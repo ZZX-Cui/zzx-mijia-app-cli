@@ -1,0 +1,71 @@
+#!/usr/bin/env node
+import { fileURLToPath } from 'node:url';
+import { isAbsolute } from 'node:path';
+import { login, logout, status } from '../src/account.js';
+import { callTool, errorResult, schemas } from '../src/tools.js';
+
+const help = `miVibeChoreo • 米家 Agent 工具
+
+  mivibe login [--qr-file FILE]     扫码登录
+  mivibe status | logout            查看状态或退出
+  mivibe tools [NAME]               列出工具或查看参数格式
+  mivibe call NAME [JSON|-]         调用工具，可从标准输入读取 JSON
+  mivibe mcp-config                 生成当前安装目录的 MCP 配置
+  mivibe mcp                        启动本地 stdio MCP 服务`;
+
+function print(value) {
+  process.stdout.write(JSON.stringify(value, null, 2) + '\n');
+}
+
+async function readArgs(raw) {
+  if (raw === undefined) return {};
+  if (raw === '-') {
+    const chunks = [];
+    for await (const chunk of process.stdin) chunks.push(chunk);
+    raw = Buffer.concat(chunks).toString('utf8');
+  }
+  try { return JSON.parse(raw); }
+  catch { throw new Error('工具参数必须是有效的 JSON。'); }
+}
+
+async function main([command, ...args]) {
+  switch (command) {
+    case undefined:
+    case '--help':
+    case '-h':
+      console.log(help);
+      return;
+    case 'login':
+      if (args.length === 0) return print(await login());
+      if (args.length === 2 && args[0] === '--qr-file' && args[1]) return print(await login({ qrFile: args[1] }));
+      break;
+    case 'status':
+      if (!args.length) return print(await status());
+      break;
+    case 'logout':
+      if (!args.length) return print(await logout());
+      break;
+    case 'tools':
+      if (!args.length) return print(Object.entries(schemas).map(([name, { description }]) => ({ name, description })));
+      if (args.length === 1 && Object.hasOwn(schemas, args[0])) return print(schemas[args[0]]);
+      break;
+    case 'call':
+      if (args.length >= 1 && args.length <= 2) return print(await callTool(args[0], await readArgs(args[1])));
+      break;
+    case 'mcp-config':
+      if (!args.length) return print({ mcpServers: { mivibe: {
+        command: process.execPath, args: [fileURLToPath(import.meta.url), 'mcp'],
+        ...(isAbsolute(process.env.XDG_CONFIG_HOME || '') ? { env: { XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME } } : {})
+      } } });
+      break;
+    case 'mcp':
+      if (!args.length) return (await import('../src/mcp.js')).serve();
+      break;
+  }
+  throw new Error('命令或参数无效，使用 --help 查看用法。');
+}
+
+main(process.argv.slice(2)).catch(error => {
+  process.stderr.write(JSON.stringify(errorResult(error)) + '\n');
+  process.exitCode = 1;
+});

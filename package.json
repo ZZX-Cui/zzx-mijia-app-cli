@@ -1,0 +1,36 @@
+{
+  "name": "mivibechoreo",
+  "version": "0.1.0",
+  "description": "Mi Home scenes, automations and device properties for AI agents",
+  "type": "module",
+  "license": "GPL-3.0-or-later",
+  "engines": {
+    "node": ">=20.11.0"
+  },
+  "bin": {
+    "mivibe": "./bin/mivibe.js"
+  },
+  "scripts": {
+    "start": "node bin/mivibe.js",
+    "mcp": "node bin/mivibe.js mcp",
+    "test": "node --test"
+  },
+  "files": [
+    "bin",
+    "src",
+    "test",
+    "assets/zhizhuangxia-logo.png",
+    "assets/customer-service-wecom.jpg",
+    "README.md",
+    "AGENTS.md",
+    "LICENSE",
+    "THIRD_PARTY.md"
+  ],
+  "dependencies": {
+    "@eyaeya/xgg-core": "3.2.2",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "ajv": "8.20.0",
+    "qrcode": "1.5.4",
+    "zod": "4.6.7"
+  }
+}
