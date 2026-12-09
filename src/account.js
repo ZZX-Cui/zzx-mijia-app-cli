@@ -8,10 +8,14 @@ import {
 import QRCode from 'qrcode';
 import { inventoryTransport } from './devices.js';
 
-function accountOptions(overrides) {
+export function configDirectory() {
   const xdg = process.env.XDG_CONFIG_HOME;
   const root = xdg && isAbsolute(xdg) ? xdg : join(homedir(), '.config');
-  return { authFile: join(root, 'mivibechoreo', 'account.json'), ...overrides };
+  return join(root, 'mivibechoreo');
+}
+
+function accountOptions(overrides) {
+  return { authFile: join(configDirectory(), 'account.json'), ...overrides };
 }
 
 export function openAccount(options = {}) {

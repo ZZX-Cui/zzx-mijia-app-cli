@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -39,4 +39,37 @@ test('a new agent can discover the same tools via CLI and MCP and share its loca
   assert.equal(invalid.isError, true);
   assert.match(JSON.parse(invalid.content[0].text).message, /required/);
   assert.equal(Buffer.concat(messages).toString(), '');
+});
+
+test('MCP login start returns an image and a local browser preview link', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'mivibe-login-mcp-'));
+  const setup = join(dir, 'mock-cloud.mjs');
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(setup, `
+globalThis.fetch = async input => {
+  const pathname = new URL(input).pathname;
+  if (pathname === '/pass/serviceLogin') return Response.json({ code: 1, location: 'https://account.xiaomi.com/test/session' });
+  if (pathname === '/longPolling/loginUrl') return Response.json({ code: 0, lp: 'https://account.xiaomi.com/test/poll', qr: 'https://account.xiaomi.com/test/image', loginUrl: 'https://account.xiaomi.com/test/scan' });
+  throw new Error('Unexpected request in test: ' + pathname);
+};
+`);
+  const agent = new Client({ name: 'qr-display-test', version: '1.0.0' });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [cli, 'mcp'],
+    env: { ...process.env, XDG_CONFIG_HOME: dir, NODE_OPTIONS: `--import=${pathToFileURL(setup).href}` },
+    stderr: 'pipe',
+  });
+  await agent.connect(transport);
+  t.after(() => agent.close());
+  const result = await agent.callTool({ name: 'account_login_start', arguments: {} });
+  const textResult = result.content.find(item => item.type === 'text')?.text;
+  const imageResult = result.content.find(item => item.type === 'image');
+  const previewUrl = textResult.match(/http:\/\/127\.0\.0\.1:\d+\/[a-f0-9]{48}/)?.[0];
+  assert.ok(previewUrl);
+  assert.equal(imageResult.mimeType, 'image/png');
+  assert.equal(Buffer.from(imageResult.data, 'base64').toString('ascii', 1, 4), 'PNG');
+  const preview = await fetch(previewUrl);
+  assert.equal(preview.status, 200);
+  assert.match(await preview.text(), /米家扫码授权/);
 });

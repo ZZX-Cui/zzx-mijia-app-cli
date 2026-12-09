@@ -8,9 +8,16 @@
 
 米家扫码授权后，通过 AI Agent 用自然语言管理家庭设备与云端属性、查看和运行米家 App 场景，创建或排查自动化。家中有兼容中枢时，也可读取和编写极客版自动化规则。
 
+## 更新内容
+
+### v0.1.1 · 2026-12-10
+
+- 中枢内网穿透：优先从米家设备清单读取中枢 MIoT IP 并验证局域网可达性，信息不足时扫描局域网；选择后可创建、查询和关闭 Cloudflare Quick Tunnel。
+- 扫码登录改进：MCP 返回 PNG 二维码；客户端不显示图片时，可打开网页查看二维码图片。
+
 ## 一句话交给其他 Agent
 
-> 请克隆 `https://github.com/ZZX-Cui/zzx-mijia-app-cli.git`，阅读项目根目录的 `AGENTS.md`，安装依赖并引导我用米家 App 扫码授权，然后按我的自然语言需求通过 CLI 或 MCP 管理设备、查看或编写米家 App 自动化及极客版规则。
+> 请克隆 `https://github.com/ZZX-Cui/zzx-mijia-app-cli.git`，阅读项目根目录的 `AGENTS.md`，安装依赖，然后按我的自然语言需求通过 CLI 或 MCP 管理米家设备、编写自动化或给中枢开内网穿透。需要操作米家账号时引导我扫码授权。
 
 ## 开始使用
 
@@ -31,12 +38,30 @@ node bin/mivibe.js login
 | 米家 App 自动化远程查看与运行 | 查看“睡前关闭”的自动化配置，然后运行“晚安”场景。 |
 | 创建 App 自动化或场景 | 温度超过 28 度时打开书房风扇。 |
 | 极客版自动化 | 用极客版中枢每天早上七点打开客厅插座。 |
+| 极客版网页内网穿透 | 帮我开一个中枢网关的内网穿透。 |
 
 支持的设备动作和状态条件以米家云端返回的设备型号能力为准。极客版功能需要家庭中已有兼容且开启极客模式的中枢。账号会话保存在运行工具的电脑上，可用 `node bin/mivibe.js status` 查看授权状态，用 `node bin/mivibe.js logout` 退出。
 
 ## 接入 MCP
 
-支持本地 stdio MCP 的 Agent 可在项目目录运行 `node bin/mivibe.js mcp-config`，并将命令输出的配置加入客户端后重新加载。CLI 和 MCP 共用本地账号会话。首次通过 MCP 授权时，让 Agent 调用 `account_login_start` 展示二维码，扫码后调用 `account_login_finish` 完成授权。
+支持本地 stdio MCP 的 Agent 可在项目目录运行 `node bin/mivibe.js mcp-config`，并将命令输出的配置加入客户端后重新加载。CLI 和 MCP 共用本地账号会话。首次通过 MCP 授权时，让 Agent 调用 `account_login_start` 展示 PNG 二维码；客户端不显示图片时，可打开工具返回的网页预览链接查看二维码。扫码后调用 `account_login_finish` 完成授权。
+
+## 在外网打开极客版网页
+
+在能访问中枢局域网的电脑或 NAS 上运行项目，对 Agent 说「帮我开一个中枢网关的内网穿透」。已登录时，Agent 会从米家设备清单识别中枢、读取 MIoT IP 属性，并检查该 IP 是否在当前局域网且返回极客版页面。账号未登录、属性不可读或 IP 不可达时，会扫描本机直连网段。你选定一台后，它会转发该中枢的 80 端口，检查公网首页，并返回临时 HTTPS 链接。若连接已注册但本机没能打开公网首页，结果会标记为 `public_unverified`，可用 `tunnel.status` 复查。发现和开隧道不需要米家扫码，登录网页仍需极客版登录码。
+
+也可以通过 CLI 操作。`ip` 和 `tunnelId` 用工具返回的值替换。
+
+```sh
+node bin/mivibe.js call tunnel.discover '{}'
+node bin/mivibe.js call tunnel.start '{"ip":"192.168.1.25"}'
+node bin/mivibe.js call tunnel.status '{}'
+node bin/mivibe.js call tunnel.stop '{"tunnelId":"tunnel-Ab12Cd"}'
+```
+
+局域网扫描最多检查四个直连私有 IPv4 网段。超过 `/24` 的网段只检查本机地址所在的 `/24`。只有返回极客版首页的设备才会列出。如果知道遗漏的中枢 IP，也可指定同一局域网中可访问的地址。
+
+脚本优先使用 PATH 中已有的 `cloudflared`。常见平台缺少客户端时会下载并校验 [Cloudflare 官方版本](https://github.com/cloudflare/cloudflared/releases/tag/2026.12.0)。隧道在后台运行，CLI 或 MCP 退出后仍可访问。持有链接的人可以打开中枢登录页，用完可让 Agent 关闭隧道。主机关机或进程退出后链接失效，再开会分配新地址。参见 [Cloudflare Quick Tunnel 文档](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/)。
 
 ## 阅读源码
 

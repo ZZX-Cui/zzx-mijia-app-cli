@@ -2,6 +2,7 @@ import Ajv from 'ajv';
 import { openAccount, startLogin, finishLogin, status, logout } from './account.js';
 import { deviceTools, deviceSchemas } from './devices.js';
 import { sceneTools, sceneSchemas } from './scenes.js';
+import { tunnelTools, tunnelSchemas } from './tunnel.js';
 
 function accountSchema(description, properties = {}) {
   return { description, inputSchema: { type: 'object', properties, additionalProperties: false } };
@@ -16,13 +17,14 @@ const auth = {
 
 export const schemas = {
   'account.status': accountSchema('检查当前米家账号登录状态。'),
-  'account.login.start': accountSchema('生成米家 App 授权二维码并展示给用户，已登录时直接返回状态。'),
+  'account.login.start': accountSchema('生成米家 App 授权二维码图片；若客户端不显示图片，提供本机浏览器预览链接。已登录时直接返回状态。'),
   'account.login.finish': accountSchema('用户扫码后查询授权结果。如果仍在等待，可再次调用。', {
     waitMs: { type: 'integer', minimum: 1, maximum: 60000, default: 20000 }
   }),
   'account.logout': accountSchema('清除此工具保存的本地米家会话。'),
   ...deviceSchemas,
-  ...sceneSchemas
+  ...sceneSchemas,
+  ...tunnelSchemas
 };
 
 const actions = { ...deviceTools, ...sceneTools };
@@ -34,6 +36,8 @@ export async function callTool(name, args = {}, accountFactory = openAccount) {
   if (!validate) throw new Error('未知工具。使用 tools 查看可用工具。');
   if (!validate(args)) throw new Error(validator.errorsText(validate.errors, { dataVar: '参数' }));
   if (Object.hasOwn(auth, name)) return auth[name](args);
+  if (name === 'tunnel.discover') return tunnelTools[name](await accountFactory());
+  if (Object.hasOwn(tunnelTools, name)) return tunnelTools[name](args);
   return actions[name](await accountFactory(), args);
 }
 

@@ -11,7 +11,8 @@ const help = `miVibeChoreo • 米家 Agent 工具
   mivibe tools [NAME]               列出工具或查看参数格式
   mivibe call NAME [JSON|-]         调用工具，可从标准输入读取 JSON
   mivibe mcp-config                 生成当前安装目录的 MCP 配置
-  mivibe mcp                        启动本地 stdio MCP 服务`;
+  mivibe mcp                        启动本地 stdio MCP 服务
+  mivibe call tunnel.discover       发现局域网中的米家极客版中枢`;
 
 function print(value) {
   process.stdout.write(JSON.stringify(value, null, 2) + '\n');
