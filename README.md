@@ -44,7 +44,7 @@ node bin/mivibe.js login
 
 ## 接入 MCP
 
-支持本地 stdio MCP 的 Agent 可在项目目录运行 `node bin/mivibe.js mcp-config`，并将命令输出的配置加入客户端后重新加载。CLI 和 MCP 共用本地账号会话。首次通过 MCP 授权时，让 Agent 调用 `account_login_start` 展示 PNG 二维码；客户端不显示图片时，可打开工具返回的网页预览链接查看二维码。扫码后调用 `account_login_finish` 完成授权。
+支持本地 stdio MCP 的 Agent 可在项目目录运行 `node bin/mivibe.js mcp-config`，并将命令输出的配置加入客户端后重新加载。CLI 和 MCP 共用本地账号会话。首次通过 MCP 授权时，让 Agent 调用 `account_login_start` 展示 PNG 二维码；客户端不显示图片时，可打开工具返回的网页预览链接查看二维码。MCP 会在展示二维码后立即在后台持续轮询小米的登录长轮询接口，既维持二维码会话，也接收手机端的「确认登录」结果；**不要等用户扫码后才调用** `account_login_finish`，该工具现在只返回当前授权状态（`pending` / `authenticated` / `expired`）。二维码有效期约 120 秒，状态为 `expired` 时重新调用 `account_login_start`。如果米家 App 提示「二维码已过期」或「系统错误 :70036」，通常是二维码会话未被持续轮询，重新生成二维码后再扫即可。
 
 ## 在外网打开极客版网页
 

@@ -1,6 +1,6 @@
 # 米家 Agent 入口
 
-用户用自然语言描述目标，你负责在这个目录调用工具。首次运行 `npm ci`。终端扫码用 `node bin/mivibe.js login`。通过 MCP 时使用 `account_login_start` 展示 PNG 二维码；如果客户端不显示图片，引导用户在运行 CloudCLI 的同一台电脑上打开返回的本机预览链接，再用 `account_login_finish` 等待手机授权。
+用户用自然语言描述目标，你负责在这个目录调用工具。首次运行 `npm ci`。终端扫码用 `node bin/mivibe.js login`（命令会自行循环等待授权）。通过 MCP 时使用 `account_login_start` 展示 PNG 二维码；MCP 会立即在后台持续轮询小米的登录长轮询接口，既维持二维码会话，也接收手机端的确认结果，**不要等用户回复「已扫码」后才调用** `account_login_finish`，它现在只返回当前状态（`pending`、`authenticated` 或 `expired`）。如果客户端不显示图片，引导用户在运行 CloudCLI 的同一台电脑上打开返回的本机预览链接。二维码约 120 秒后过期，状态为 `expired` 时重新调用 `account_login_start`。若米家 App 提示「二维码已过期」或「系统错误 :70036」，说明二维码会话没有被持续轮询，重新生成二维码后再扫。
 
 ## 发现和调用
 

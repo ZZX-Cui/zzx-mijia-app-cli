@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -11,6 +11,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 
 const run = promisify(execFile);
 const cli = fileURLToPath(new URL('../bin/mivibe.js', import.meta.url));
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 test('a new agent can discover the same tools via CLI and MCP and share its local account directory', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'mivibe-agent-'));
@@ -41,15 +42,20 @@ test('a new agent can discover the same tools via CLI and MCP and share its loca
   assert.equal(Buffer.concat(messages).toString(), '');
 });
 
-test('MCP login start returns an image and a local browser preview link', async t => {
+test('MCP login start returns an image, a preview link and keeps the QR session alive', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'mivibe-login-mcp-'));
   const setup = join(dir, 'mock-cloud.mjs');
+  const logPath = join(dir, 'requests.log');
   t.after(() => rm(dir, { recursive: true, force: true }));
   await writeFile(setup, `
+import { appendFileSync } from 'node:fs';
+const log = ${JSON.stringify(logPath)};
 globalThis.fetch = async input => {
   const pathname = new URL(input).pathname;
+  appendFileSync(log, pathname + '\\n');
   if (pathname === '/pass/serviceLogin') return Response.json({ code: 1, location: 'https://account.xiaomi.com/test/session' });
   if (pathname === '/longPolling/loginUrl') return Response.json({ code: 0, lp: 'https://account.xiaomi.com/test/poll', qr: 'https://account.xiaomi.com/test/image', loginUrl: 'https://account.xiaomi.com/test/scan' });
+  if (pathname === '/test/poll') return Response.json({ code: 1 });
   throw new Error('Unexpected request in test: ' + pathname);
 };
 `);
@@ -72,4 +78,13 @@ globalThis.fetch = async input => {
   const preview = await fetch(previewUrl);
   assert.equal(preview.status, 200);
   assert.match(await preview.text(), /米家扫码授权/);
+  // Showing the QR must immediately start long-polling `lp`, otherwise Xiaomi
+  // discards the session and the app reports an expired QR / error 70036.
+  const seen = async () => (await readFile(logPath, 'utf8')).split('\n');
+  for (let i = 0; i < 40 && !(await seen()).includes('/test/poll'); i++) await wait(50);
+  assert.ok((await seen()).includes('/test/poll'));
+  const finish = await agent.callTool({ name: 'account_login_finish', arguments: {} });
+  const status = JSON.parse(finish.content[0].text);
+  assert.equal(status.authenticated, false);
+  assert.ok(['pending', 'expired'].includes(status.status), `unexpected status ${status.status}`);
 });
