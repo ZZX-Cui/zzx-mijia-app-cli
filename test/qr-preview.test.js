@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { once } from 'node:events';
+import { createConnection } from 'node:net';
 import QRCode from 'qrcode';
 import { createQrPreview } from '../src/qr-preview.js';
 
@@ -28,4 +30,15 @@ test('QR preview serves the PNG only from its random loopback URL and closes on 
 
 test('QR preview refuses an expired login QR', async () => {
   await assert.rejects(createQrPreview('AA==', new Date(Date.now() - 1000).toISOString()), /二维码已过期/);
+});
+
+test('finishing login closes a browser preconnection with no HTTP request', { timeout: 2000 }, async t => {
+  const preview = await createQrPreview('AA==', new Date(Date.now() + 30000).toISOString());
+  const url = new URL(preview.url);
+  const socket = createConnection({ host: url.hostname, port: Number(url.port) });
+  t.after(() => { socket.destroy(); return preview.close(); });
+  await once(socket, 'connect');
+  const closed = once(socket, 'close');
+  await preview.close();
+  await closed;
 });

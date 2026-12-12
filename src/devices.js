@@ -1,3 +1,5 @@
+import { readBack, unconfirmed, writeOnce } from './write-confirmation.js';
+
 const homeId = { type: 'string', pattern: '^[0-9]+$', description: 'home.list 返回的家庭 ID' };
 const did = { type: 'string', minLength: 1, description: 'device.list 返回的设备 ID' };
 const iid = { type: 'integer', minimum: 1 };
@@ -16,7 +18,7 @@ export const deviceSchemas = {
   'device.get': tool('读取一个设备属性。source 可选择自动、设备实时值或云缓存。', {
     ...propertyFields, source: { enum: ['auto', 'device', 'cache'] }
   }, Object.keys(propertyFields)),
-  'device.set': tool('按设备规格写入一个 MIoT 属性，value 使用规格规定的 JSON 类型。', {
+  'device.set': tool('写入 MIoT 属性，可读属性自动从设备回读。只写属性仅返回受理状态。', {
     ...propertyFields, value: scalar
   }),
   'device.action': tool('调用一个 MIoT 动作，inputs 按规格顺序提供各参数的值。', {
@@ -24,7 +26,12 @@ export const deviceSchemas = {
   }, ['homeId', 'did', 'siid', 'aiid']),
   'device.rename': tool('修改米家 APP 中的设备名称，并从家庭清单读回名称。', {
     ...deviceFields, name: { type: 'string', minLength: 1, maxLength: 64 }
-  })
+  }),
+  'device.move': tool('调整同一家庭内设备所属的房间并回读。目标已满足时跳过写入。', {
+    ...deviceFields,
+    roomId: { type: 'string', description: 'home.list 返回的目标房间 ID，空字符串表示默认房间。' },
+    fromRoomId: { type: 'string', description: '可选，device.list 的原房间 ID，默认房间填空字符串。原房间变化时停止。' }
+  }, ['homeId', 'did', 'roomId'])
 };
 
 function deviceSelector({ homeId, did }) {
@@ -114,23 +121,83 @@ async function rename({ client, transport }, args) {
   const existing = await client.resolveDevice(target);
   if (existing.name === name) return { ...target, name, changed: false, confirmed: true };
 
-  try {
-    await transport.request('/device/rename', {
-      did: target.did, newName: name, is_group: false, app_version: 1
-    }, { mutation: true });
-  } catch (error) {
-    if (error.code !== 'NOT_CONFIRMED') throw error;
-    // A lost write reply can still be verified by a fresh read.
-  }
+  await writeOnce(() => transport.request('/device/rename', {
+    did: target.did, newName: name, is_group: false, app_version: 1
+  }, { mutation: true }));
+  const confirmed = await readBack(async () => {
+    client.clearCache();
+    return (await client.resolveDevice(target)).name === name;
+  });
+  if (confirmed) return { ...target, name, changed: true, confirmed: true };
   client.clearCache();
-  try {
-    const current = await client.resolveDevice(target);
-    if (current.name === name) return { ...target, name, changed: true, confirmed: true };
-  } catch {
-    // Preserve the uncertainty of the write even when the read fails.
-  }
+  throw unconfirmed('尚未从米家读回新名称。请用 device.list 核对设备当前名称。');
+}
+
+async function placement(client, target, roomId) {
   client.clearCache();
-  throw Object.assign(new Error('尚未从米家读回新名称。请用 device.list 核对设备当前名称。'), { code: 'NOT_CONFIRMED' });
+  const homes = (await client.listHomes()).filter(home => home.id === target.homeId);
+  const home = homes[0];
+  if (homes.length !== 1 || !Number.isSafeInteger(home.uid) || home.uid <= 0 || !Array.isArray(home.roomlist)) {
+    throw new Error('无法核对家庭和房间，请重新读取 home.list。');
+  }
+  const rooms = home.roomlist;
+  if (roomId !== '' && (roomId === home.id || rooms.filter(room => room.id === roomId).length !== 1)) {
+    throw new Error('请选择当前家庭的唯一目标房间。');
+  }
+  const device = await client.resolveDevice(target);
+  if (device.home_id !== target.homeId || device.did !== target.did) throw new Error('设备不属于所选家庭。');
+  const matches = rooms.filter(room => room.dids?.includes(target.did));
+  const current = matches[0]?.id ?? '';
+  if (matches.length > 1 || (device.room_id != null && device.room_id !== current)) {
+    throw new Error('设备房间归属冲突，请在米家 App 中核对。');
+  }
+  return { owner: home.uid, roomId: current, room: matches[0]?.name ?? '默认房间' };
+}
+
+async function move({ client, transport }, args) {
+  const target = deviceSelector(args);
+  const { roomId, fromRoomId } = args;
+  const before = await placement(client, target, roomId);
+  const result = { ...target, previousRoomId: before.roomId, roomId, confirmed: true };
+  if (before.roomId === roomId) return { ...result, room: before.room, changed: false };
+  if (fromRoomId !== undefined && before.roomId !== fromRoomId) {
+    throw new Error('设备所在房间已变化，请用 device.list 重新核对。');
+  }
+  // Mi Home uses the home ID for devices outside all named rooms.
+  await writeOnce(() => transport.request('/homeroom/bind_device_to_room', {
+    id: roomId || target.homeId, did: target.did, home_owner: before.owner
+  }, { mutation: true }));
+  const after = await readBack(async () => {
+    const current = await placement(client, target, roomId);
+    return current.owner === before.owner && current.roomId === roomId && current;
+  });
+  if (after) return { ...result, room: after.room, changed: true };
+  client.clearCache();
+  throw unconfirmed('尚未确认换房结果，请用 device.list 核对设备所在房间，勿重复提交。');
+}
+
+async function setProperty({ client }, args) {
+  const target = deviceSelector(args);
+  const property = { siid: args.siid, piid: args.piid };
+  const spec = await client.deviceSpec(target);
+  const entry = spec.properties.find(p => p.siid === property.siid && p.piid === property.piid);
+  const ack = await writeOnce(() => client.setProperty(target, property, args.value));
+  if (!entry?.access.includes('read')) {
+    if (!ack) throw unconfirmed('只写属性未收到明确回执，请核对设备状态，勿重复提交。');
+    return { ...ack, status: 'accepted', confirmed: false, readback: 'not_readable' };
+  }
+  let mismatch = false;
+  const observed = await readBack(async () => {
+    const current = await client.getProperty(target, property, { source: 'device' });
+    if (!current.confirmed) return;
+    if (current.value === args.value) return current;
+    mismatch = true;
+  });
+  if (!observed) {
+    const reason = mismatch ? '设备实时值与目标值不一致' : '暂时无法读到设备实时值';
+    throw unconfirmed(reason + '，请用 device.get 指定 source 为 device 核对，勿重复提交。');
+  }
+  return { ...ack, ...target, ...property, status: 'ok', confirmed: true, value: observed.value, readback: 'matched' };
 }
 
 export const deviceTools = {
@@ -151,11 +218,10 @@ export const deviceTools = {
   'device.get'({ client }, args) {
     return client.getProperty(deviceSelector(args), { siid: args.siid, piid: args.piid }, { source: args.source ?? 'auto' });
   },
-  'device.set'({ client }, args) {
-    return client.setProperty(deviceSelector(args), { siid: args.siid, piid: args.piid }, args.value);
-  },
+  'device.set': setProperty,
   'device.action'({ client }, args) {
     return client.action(deviceSelector(args), { siid: args.siid, aiid: args.aiid, inputs: args.inputs ?? [] });
   },
-  'device.rename': rename
+  'device.rename': rename,
+  'device.move': move
 };

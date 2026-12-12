@@ -55,11 +55,14 @@ test('file-based login shows a private PNG and only removes the file it created'
   await assert.rejects(login({ ...runtime, qrFile }), { code: 'EEXIST' });
   assert.equal(await readFile(qrFile, 'utf8'), 'existing file');
   await rm(qrFile);
+  let displays = 0;
   const result = await login({ ...runtime, qrFile, async onQr(shown) {
+    displays++;
     assert.equal(shown.qrFile, qrFile);
     assert.equal((await readFile(qrFile)).toString('ascii', 1, 4), 'PNG');
     if (process.platform !== 'win32') assert.equal((await stat(qrFile)).mode & 0o777, 0o600);
   } });
   assert.deepEqual(result, { authenticated: true });
+  assert.equal(displays, 1);
   await assert.rejects(stat(qrFile), { code: 'ENOENT' });
 });

@@ -1,13 +1,16 @@
 #!/usr/bin/env node
 import { fileURLToPath } from 'node:url';
 import { isAbsolute } from 'node:path';
-import { login, logout, status } from '../src/account.js';
+import { defaultAuthFile, lockAccount, login, logout, status } from '../src/account.js';
+import { storageStatus } from '../src/credential-vault.js';
 import { callTool, errorResult, schemas } from '../src/tools.js';
 import { ensureVaultInTerminal } from '../src/vault-cli.js';
 
 const help = `miVibeChoreo • 米家 Agent 工具
 
   mivibe login [--qr-file FILE]     扫码登录
+  mivibe encryption [on|off]        查看、开启加密或改为明文保存
+  mivibe lock                       立即结束 12 小时解锁会话
   mivibe status | logout            查看状态或退出
   mivibe tools [NAME]               列出工具或查看参数格式
   mivibe call NAME [JSON|-]         调用工具，可从标准输入读取 JSON
@@ -47,6 +50,15 @@ async function main([command, ...args]) {
         return print(await login({ qrFile: args[1] }));
       }
       break;
+    case 'encryption':
+      if (!args.length) return print(await storageStatus(defaultAuthFile()));
+      if (args.length === 1 && ['on', 'off'].includes(args[0])) {
+        return print(await ensureVaultInTerminal({ initializeEmpty: true, enabled: args[0] === 'on' }));
+      }
+      break;
+    case 'lock':
+      if (!args.length) return print(await lockAccount());
+      break;
     case 'status':
       if (!args.length) {
         await ensureVaultInTerminal();
@@ -64,16 +76,17 @@ async function main([command, ...args]) {
       if (args.length >= 1 && args.length <= 2) {
         const name = args[0];
         if (!Object.hasOwn(schemas, name)) return print(await callTool(name, await readArgs(args[1])));
-        if (name === 'account.unlock') {
+        if (name === 'account.unlock' || name === 'account.encryption') {
           const input = await readArgs(args[1]);
-          if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length) {
+          const setting = name === 'account.encryption';
+          if (!input || typeof input !== 'object' || Array.isArray(input) ||
+              (setting ? typeof input.enabled !== 'boolean' || Object.keys(input).length !== 1 : Object.keys(input).length)) {
             return print(await callTool(name, input));
           }
-          await ensureVaultInTerminal({ initializeEmpty: true });
-          return print({ unlocked: true });
+          return print(await ensureVaultInTerminal({ initializeEmpty: true, enabled: input.enabled }));
         }
         const input = await readArgs(args[1]);
-        if (!['account.logout', 'tunnel.start', 'tunnel.status', 'tunnel.stop'].includes(name)) {
+        if (!['account.logout', 'account.lock', 'account.storage', 'tunnel.start', 'tunnel.status', 'tunnel.stop'].includes(name)) {
           await ensureVaultInTerminal({ initializeEmpty: name === 'account.login.start' });
         }
         return print(await callTool(name, input));

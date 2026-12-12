@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { CloudClient } from '@eyaeya/xgg-core';
 import { assertPropertyValue, deviceTools, inventoryTransport } from '../src/devices.js';
+import { callTool } from '../src/tools.js';
 
 // A small, synthetic home behind the published SDK. No credentials or network.
 const target = { homeId: '1', did: 'example-fan' };
@@ -93,6 +94,87 @@ test('a lost rename reply is verified without replaying the write', async () => 
   };
   assert.equal((await deviceTools['device.rename'](ctx, { ...target, name: '桌面风扇' })).confirmed, true);
   assert.equal(ctx.writes.length, 1);
+});
+
+test('room changes use the owner, verify fresh membership and skip repeated moves', async () => {
+  const ctx = account();
+  const request = ctx.transport.request;
+  const rooms = [{ id: 2, name: '书房', dids: [target.did] }, { id: 3, name: '客厅', dids: [] }];
+  const writes = [];
+  ctx.transport.request = async (path, body, options) => {
+    if (path === '/v2/homeroom/gethome_merged') {
+      return { homelist: [{ id: 1, uid: 42, name: '示例家庭', roomlist: rooms }] };
+    }
+    if (path !== '/homeroom/bind_device_to_room') return request(path, body, options);
+    assert.equal(options.mutation, true);
+    writes.push(body);
+    for (const room of rooms) room.dids = String(room.id) === body.id ? [body.did] : [];
+    if (writes.length === 1) throw Object.assign(new Error('Lost reply'), { code: 'NOT_CONFIRMED' });
+    return true;
+  };
+  const move = (fromRoomId, roomId) => callTool('device.move', { ...target, roomId, fromRoomId }, () => ctx);
+  await assert.rejects(move('2', '999'), /目标房间/);
+  await assert.rejects(move('', '3'), /已变化/);
+  rooms[1].dids.push(target.did);
+  await assert.rejects(move('2', '3'), /冲突/);
+  rooms[1].dids = [];
+  assert.equal(writes.length, 0);
+  assert.deepEqual(await move('2', '3'), { ...target, previousRoomId: '2', roomId: '3', room: '客厅', confirmed: true, changed: true });
+  assert.equal((await move('2', '3')).changed, false);
+  assert.equal((await move('3', '')).roomId, '');
+  assert.equal((await move('', '2')).room, '书房');
+  assert.deepEqual(writes, ['3', '1', '2'].map(id => ({ id, did: target.did, home_owner: 42 })));
+});
+
+test('a room write without matching membership is not repeated or reported as confirmed', async () => {
+  const ctx = account();
+  let writes = 0;
+  const request = ctx.transport.request;
+  ctx.transport.request = async (path, ...args) => {
+    if (path === '/homeroom/bind_device_to_room') { writes++; return true; }
+    return request(path, ...args);
+  };
+  await assert.rejects(deviceTools['device.move'](ctx, { ...target, roomId: '' }), { code: 'NOT_CONFIRMED' });
+  assert.equal(writes, 1);
+});
+
+test('a lost property receipt is reconciled with live reads, never another write', async () => {
+  const ctx = account();
+  const request = ctx.transport.request;
+  let reads = 0;
+  ctx.transport.request = async (path, ...args) => {
+    const reply = await request(path, ...args);
+    if (path === '/miotspec/prop/set') throw Object.assign(new Error('Lost reply'), { code: 'NOT_CONFIRMED' });
+    if (path === '/miotspec/prop/get' && ++reads === 1) reply[0].value = 3;
+    return reply;
+  };
+  const result = await deviceTools['device.set'](ctx, { ...target, ...speed, value: 5 });
+  assert.equal(result.readback, 'matched');
+  assert.equal(result.value, 5);
+  assert.equal(reads, 2);
+  assert.equal(ctx.writes.length, 1);
+});
+
+test('write-only properties stay unconfirmed and a conflicting live value is reported', async () => {
+  const ctx = account();
+  const args = { ...target, ...speed, value: 5 };
+  const spec = ctx.transport.getSpec;
+  ctx.transport.getSpec = async type => {
+    const result = await spec(type);
+    result.services[0].properties[0].access = ['write'];
+    return result;
+  };
+  let reads = 0;
+  ctx.client.getProperty = async () => { reads++; return { confirmed: true, value: 3 }; };
+  const accepted = await deviceTools['device.set'](ctx, args);
+  assert.equal(accepted.confirmed, false);
+  assert.equal(accepted.readback, 'not_readable');
+  assert.equal(reads, 0);
+  ctx.transport.getSpec = spec;
+  ctx.client.clearCache();
+  await assert.rejects(deviceTools['device.set'](ctx, args), { code: 'NOT_CONFIRMED', message: /不一致/ });
+  assert.equal(reads, 2);
+  assert.equal(ctx.writes.length, 2);
 });
 
 test('empty device page requires independent household membership evidence', async () => {

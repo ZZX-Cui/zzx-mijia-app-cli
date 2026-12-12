@@ -26,7 +26,23 @@ function fixture() {
       requests.push(method);
       if (method === 'GetSimpleSceneList') {
         assert.equal(body.owner_uid, ownerUid);
-        return { manual_scene_info_list: writes.map((b,i) => ({ scene_id: String(i+1), name: b.name })) };
+        const lists = { manual_scene_info_list: [], auto_scene_info_list: [] };
+        writes.forEach((b, i) => {
+          const manual = b.scene_trigger.triggers[0].src === 'user';
+          lists[manual ? 'manual_scene_info_list' : 'auto_scene_info_list'].push({
+            scene_id: String(i + 1), name: b.name, home_id: homeId
+          });
+        });
+        return lists;
+      }
+      if (method === 'GetSceneList') {
+        assert.equal(mode?.mutation, undefined);
+        return { data: { scene_info_list: writes.map((b, i) => ({
+          ...b, scene_id: String(i + 1), scene_trigger: JSON.stringify(b.scene_trigger),
+          scene_action: JSON.stringify({ ...b.scene_action, actions: b.scene_action.actions.map(a => ({
+            ...a, id: a.id + 20, payload_json: JSON.stringify(a.payload_json)
+          })) })
+        })) } };
       }
       if (method === 'GetSceneTCAConfigV3') {
         assert.deepEqual(body.home_data_list, [{ home_id: homeId, owner_uid: ownerUid, did: [did] }]);
@@ -55,7 +71,9 @@ test('manual, timer and device-triggered APP scenes use fresh device cards and t
   assert.equal(cards.actions.length, 1);
   assert.equal(cards.triggers.length, 1);
   const args = { homeId, name: '例一', actions: [{ did, cardId: cards.actions[0].cardId, delaySeconds: 3 }] };
-  assert.equal((await sceneTools['scene.create'](account, args)).sceneId, '1');
+  const created = await sceneTools['scene.create'](account, args);
+  assert.equal(created.sceneId, '1');
+  assert.equal(created.confirmed, true);
   assert.equal(writes[0].uid, actorUid);
   assert.equal(writes[0].scene_trigger.triggers[0].key, 'user.click');
   assert.deepEqual(writes[0].scene_action.actions[0].payload_json, {
@@ -81,7 +99,14 @@ test('the agent combines alternative triggers, state conditions and an else bran
     trigger: [{ type: 'device', did, cardId: triggers[0].cardId }, { type: 'daily', at: '08:30' }],
     conditions: [{ did, cardId: conditions[0].cardId, durationSeconds: 5 }], conditionMode: 'any',
     activeWindow: { from: '22:30', to: '06:00', weekdays: [5, 1] } };
-  await call('automation.create', args);
+  const preview = await call('automation.preview', args);
+  assert.equal(preview.canCreate, true);
+  assert.equal(preview.triggers[1].at, '08:30');
+  assert.equal(preview.conditions[0].durationSeconds, 5);
+  assert.equal(preview.elseActions[0].delaySeconds, 20);
+  assert.deepEqual(preview.activeWindow, args.activeWindow);
+  assert.equal(writes.length, 0);
+  assert.equal((await call('automation.create', args)).confirmed, true);
   const [rule] = writes;
   assert.deepEqual(rule.scene_trigger.triggers.map(t => [t.key, t.order]), [['event.2.1', 1], ['timer.crontab', 2]]);
   assert.equal(rule.scene_condition.express, 1);
@@ -102,6 +127,7 @@ test('scene create reports ambiguous ACKs without replay and preserves definite 
   const args = { homeId, name: '例四', actions: [{ did, cardId: actions[0].cardId }] };
   const request = account.transport.request;
   account.transport.request = async (path, ...rest) => {
+    if (path.endsWith('/GetSimpleSceneList')) return { manual_scene_info_list: [] };
     const response = await request(path, ...rest);
     return path.endsWith('/Edit') ? { scene_id: 'invalid' } : response;
   };
@@ -111,7 +137,71 @@ test('scene create reports ambiguous ACKs without replay and preserves definite 
     if (path.endsWith('/Edit')) throw Object.assign(new Error('denied'), { code: 'GATEWAY' });
     return request(path, ...rest);
   };
-  await assert.rejects(sceneTools['scene.create'](account, { ...args, name: '例五' }), { code: 'GATEWAY' });
+  const changed = { ...args, name: '例五', actions: [{ ...args.actions[0], delaySeconds: 5 }] };
+  await assert.rejects(sceneTools['scene.create'](account, changed), { code: 'GATEWAY' });
+  assert.equal(writes.length, 1);
+});
+
+test('preview reports same-name and equivalent rules without editing or exposing the account', async () => {
+  const { account, writes, requests } = fixture();
+  const call = (name, args) => callTool(name, args, () => account);
+  const { actions: [card] } = await call('scene.cards', { homeId, did });
+  const args = { homeId, name: '开灯', actions: [{ did, cardId: card.cardId }] };
+  const preview = await call('scene.preview', args);
+  assert.equal(preview.actions[0].device, device.name);
+  assert.equal(preview.actions[0].value, true);
+  assert.equal(preview.canCreate, true);
+  assert.doesNotMatch(JSON.stringify(preview), /uid|owner_uid|payload_json/i);
+  assert.equal(requests.includes('Edit'), false);
+  assert.equal((await call('scene.create', args)).confirmed, true);
+  for (const [name, reason] of [[' 开灯 ', 'name'], ['另一个名称', 'behavior']]) {
+    const next = { ...args, name };
+    const result = await call('scene.preview', next);
+    assert.equal(result.canCreate, false);
+    assert.deepEqual(result.duplicates, [{ sceneId: '1', name: args.name, kind: 'manual', reason }]);
+    await assert.rejects(call('scene.create', next), { code: 'DUPLICATE_SCENE', duplicates: result.duplicates });
+  }
+  const changed = { ...args, name: '延时开灯', actions: [{ ...args.actions[0], delaySeconds: 1 }] };
+  assert.equal((await call('scene.preview', changed)).canCreate, true);
+  assert.equal(writes.length, 1);
+});
+
+test('a lost scene receipt can be confirmed by an exact new definition without replay', async () => {
+  const { account, writes } = fixture();
+  const { actions: [card] } = await sceneTools['scene.cards'](account, { homeId, did });
+  const request = account.transport.request;
+  account.transport.request = async (path, ...rest) => {
+    const reply = await request(path, ...rest);
+    if (path.endsWith('/Edit')) throw Object.assign(new Error('Lost reply'), { code: 'NOT_CONFIRMED' });
+    return reply;
+  };
+  const args = { homeId, name: '定时开灯', actions: [{ did, cardId: card.cardId }], trigger: { type: 'daily', at: '11:00' } };
+  const result = await sceneTools['automation.create'](account, args);
+  assert.equal(result.status, 'confirmed');
+  assert.equal(result.sceneId, '1');
+  await assert.rejects(sceneTools['automation.create'](account, { ...args, name: '重复' }), { code: 'DUPLICATE_SCENE' });
+  assert.equal(writes.length, 1);
+});
+
+test('readback flags changed actions and enabled state, concurrent creates cannot both submit', async () => {
+  const { account, writes } = fixture();
+  const { actions: [card] } = await sceneTools['scene.cards'](account, { homeId, did });
+  const args = { homeId, name: '回读', actions: [{ did, cardId: card.cardId }] };
+  const request = account.transport.request;
+  account.transport.request = async (path, ...rest) => {
+    const reply = await request(path, ...rest);
+    if (path.endsWith('/GetSceneList')) {
+      Object.assign(reply.data.scene_info_list[0], { enable: false, scene_action: { mode: 1, actions: [] } });
+    }
+    return reply;
+  };
+  const pending = sceneTools['scene.create'](account, args);
+  await assert.rejects(sceneTools['scene.create'](account, args), { code: 'SCENE_BUSY' });
+  const result = await pending;
+  assert.equal(result.confirmed, false);
+  assert.equal(result.readback, 'mismatch');
+  assert.deepEqual(result.differences, ['actions', 'enabled']);
+  assert.equal(writes.length, 1);
 });
 
 test('daily and native geek graphs travel through rule validation and the chosen hub', async () => {

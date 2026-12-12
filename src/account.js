@@ -6,7 +6,7 @@ import {
   createCloudTransport, readCloudCredentials
 } from '@eyaeya/xgg-core';
 import QRCode from 'qrcode';
-import { credentialStore, isVaultUnlocked, lockVault, unlockVault, vaultInfo, VaultLockedError } from './credential-vault.js';
+import { credentialStore, forgetStorage, isVaultUnlocked, lockVault, unlockVault, vaultInfo, VaultLockedError } from './credential-vault.js';
 import { inventoryTransport } from './devices.js';
 
 const loginPolls = new Map();
@@ -178,11 +178,19 @@ export async function login({ qrFile, onQr = displayQr, ...options } = {}) {
     } else {
       terminal = await QRCode.toString(result.loginUrl, { type: 'utf8', margin: 4 });
     }
-    const completed = await cloudLoginComplete({
+    let completed = await cloudLoginComplete({
       ...runtime,
       waitMs: 120_000,
       onPolling: () => onQr({ terminal, qrFile, expiresAt: result.expiresAt })
     });
+    // A short network timeout can leave the original QR valid. Resume its
+    // poll once, without issuing or displaying a second QR.
+    if (!completed.authenticated) {
+      const remaining = Date.parse(result.expiresAt) - (runtime.now ?? Date.now)();
+      if (remaining > 0) {
+        completed = await cloudLoginComplete({ ...runtime, waitMs: Math.min(remaining, 120_000) });
+      }
+    }
     return { authenticated: completed.authenticated };
   } finally {
     if (qrHandle) await removeQrFile(qrHandle, qrFile);
@@ -200,12 +208,20 @@ export async function status(options = {}) {
 
 export async function logout(options = {}) {
   const runtime = { ...options, authFile: options.authFile ?? defaultAuthFile() };
-  const store = credentialStore(runtime.authFile);
-  if (!runtime.store && store) runtime.store = store;
-  const session = loginPolls.get(runtime.authFile);
-  session?.controller.abort();
-  loginPolls.delete(runtime.authFile);
+  await endSession(runtime.authFile);
   await cloudLogout(runtime);
-  lockVault(runtime.authFile);
+  await forgetStorage(runtime.authFile);
   return { authenticated: false };
+}
+
+async function endSession(authFile) {
+  const session = loginPolls.get(authFile);
+  session?.controller.abort();
+  loginPolls.delete(authFile);
+  await lockVault(authFile);
+}
+
+export async function lockAccount(authFile = defaultAuthFile()) {
+  await endSession(authFile);
+  return { locked: (await vaultInfo(authFile)).mode !== 'plain' };
 }

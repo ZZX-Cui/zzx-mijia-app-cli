@@ -1,4 +1,6 @@
-import { defaultAuthFile, isVaultUnlocked, unlockVault, vaultInfo } from './account.js';
+import { createInterface } from 'node:readline/promises';
+import { defaultAuthFile, unlockVault, vaultInfo } from './account.js';
+import { resumeVault, usePlainStorage } from './credential-vault.js';
 
 function readSecret(prompt) {
   const input = process.stdin;
@@ -37,21 +39,34 @@ function readSecret(prompt) {
       }
     };
     input.setRawMode(true);
-    input.resume();
     input.on('data', onData);
     input.once('end', onEnd);
+    input.resume();
     process.stderr.write(prompt);
   });
 }
 
-export async function ensureVaultInTerminal({ authFile = defaultAuthFile(), initializeEmpty = false } = {}) {
-  if (isVaultUnlocked(authFile)) {
-    await unlockVault('', authFile);
-    return true;
+async function choosePlainStorage() {
+  if (!process.stdin.isTTY || !process.stderr.isTTY) throw new Error('请在交互式终端选择凭证保存方式。');
+  const terminal = createInterface({ input: process.stdin, output: process.stderr });
+  try {
+    const answer = await terminal.question('是否加密本机登录凭证和待扫码数据？默认加密，输入 n 将以明文保存 [Y/n] ');
+    return answer.trim().toLowerCase() === 'n';
+  } finally {
+    terminal.close();
   }
+}
+
+export async function ensureVaultInTerminal({ authFile = defaultAuthFile(), initializeEmpty = false, enabled } = {}) {
+  const active = await resumeVault(authFile);
+  if (active && (enabled === undefined || enabled === (active.mode === 'encrypted'))) return active;
   const info = await vaultInfo(authFile);
+  if (enabled === false || (info.needsSetup && enabled === undefined && (initializeEmpty || info.hasData) && await choosePlainStorage())) {
+    const original = info.mode === 'encrypted' ? await readSecret('切换到明文保存，请输入原加密口令：') : undefined;
+    return usePlainStorage(authFile, original);
+  }
   if (!info.hasData && !initializeEmpty) return false;
-  const setup = info.needsSetup;
+  const setup = info.mode !== 'encrypted';
 
   for (let attempt = 0; attempt < 3; attempt++) {
     const passphrase = await readSecret(setup
@@ -65,8 +80,7 @@ export async function ensureVaultInTerminal({ authFile = defaultAuthFile(), init
       }
     }
     try {
-      await unlockVault(passphrase, authFile);
-      return true;
+      return await unlockVault(passphrase, authFile);
     } catch (error) {
       if (setup && ['请设置至少 12 个字符的加密口令。', '口令长度无效。'].includes(error.message)) {
         process.stderr.write(`${error.message}\n`);

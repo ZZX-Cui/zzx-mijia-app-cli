@@ -52,7 +52,12 @@ export async function createQrPreview(pngBase64, expiresAt) {
     if (closed) return Promise.resolve();
     closed = true;
     clearTimeout(timer);
-    return new Promise(resolve => server.close(() => resolve()));
+    return new Promise(resolve => {
+      server.close(() => resolve());
+      // Browsers may open a spare socket without ever sending a request.
+      // Once the QR expires or login finishes, no preview is needed.
+      server.closeAllConnections();
+    });
   };
   timer = setTimeout(close, expires.getTime() - Date.now());
   timer.unref();

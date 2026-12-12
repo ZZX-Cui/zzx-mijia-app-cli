@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { assertPropertyValue } from './devices.js';
 import { decodeConditions, describeCondition, wireCondition } from './conditions.js';
 import { geekSchemas, geekTools } from './geek.js';
+import { compareWith, describePlan, section } from './scene-review.js';
+import { readBack, unconfirmed, writeOnce } from './write-confirmation.js';
 
 const service = '/appgateway/miot/appsceneservice/AppSceneService/';
 const id = { type: 'string', minLength: 1 };
@@ -47,12 +49,17 @@ const automation = {
   }, []),
 };
 
+const manualInput = object(definition, ['homeId','name','actions']);
+const automaticInput = object(automation, ['homeId','name','actions','trigger']);
+
 export const sceneSchemas = {
   'scene.list': tool('List manual scenes, automations and voice scenes in this home.', object({ homeId: id })),
   'scene.get': tool('读取所选米家场景的名称、启用状态、触发器、条件、动作和生效时间。', object({ homeId: id, sceneId: id })),
   'scene.cards': tool('读取设备可用的触发、状态条件和动作卡，返回创建规则所需的 cardId。', object({ homeId: id, did: id })),
-  'scene.create': tool('用设备动作或已有手动场景创建有序的手动场景。', object(definition, ['homeId','name','actions'])),
-  'automation.create': tool('用定时或设备卡触发米家自动化。可组合多个触发器、全部或任一状态条件和否则动作。', object(automation, ['homeId','name','actions','trigger'])),
+  'scene.preview': tool('只读预览手动场景的设备、动作、延时和重复项。参数与 scene.create 相同。', manualInput),
+  'automation.preview': tool('只读预览自动化的触发、条件、动作、否则分支、生效时段和重复项。参数与 automation.create 相同。', automaticInput),
+  'scene.create': tool('创建手动场景并回读配置。遇到重复项时停止，未确认时请用 scene.get 核对。', manualInput),
+  'automation.create': tool('创建定时或设备触发的自动化并回读配置。支持组合条件、否则动作及生效时段，遇到重复项时停止。', automaticInput),
   'scene.run': tool('Run a manual scene by its ID in the selected home.', object({ homeId: id, sceneId: id })),
   ...geekSchemas,
 };
@@ -74,7 +81,8 @@ async function listScenes(account, home) {
     if (raw[key] === undefined) return [];
     if (!Array.isArray(raw[key])) throw new Error('Incomplete scene list.');
     return raw[key].map(row => {
-      if (row.scene_id == null || (row.home_id != null && String(row.home_id) !== home.homeId)) {
+      if (!row || !sceneIdentity(row.scene_id) || typeof row.name !== 'string' ||
+          (row.home_id != null && String(row.home_id) !== home.homeId)) {
         throw new Error('Unexpected scene identity in cloud response.');
       }
       return { sceneId: String(row.scene_id), name: row.name, kind };
@@ -82,11 +90,8 @@ async function listScenes(account, home) {
   });
 }
 
-// The cloud sometimes encodes individual behavior sections as JSON strings.
-function section(raw) {
-  if (typeof raw === 'string' && raw.trim() === 'null') return null;
-  if (typeof raw !== 'string' || !['{','['].includes(raw.trim()[0])) return raw;
-  return JSON.parse(raw);
+function sceneIdentity(value) {
+  return Number.isSafeInteger(value) && value > 0 || typeof value === 'string' && value.trim().length > 0;
 }
 
 const behaviorKeys = new Set([
@@ -108,21 +113,31 @@ function behavior(value) {
   return visible;
 }
 
-async function getScene(account, { homeId, sceneId }) {
-  const home = await resolveHome(account, homeId);
-  const matches = (await listScenes(account, home)).filter(s => s.sceneId === sceneId);
-  if (matches.length !== 1) throw new Error('Select a unique scene from scene.list in this home.');
+async function definitions(account, home) {
   const result = await account.transport.request(service + 'GetSceneList', {
-    app_version: 20, get_type: 2, home_id: homeId, owner_uid: home.ownerUid,
+    app_version: 20, get_type: 2, home_id: home.homeId, owner_uid: home.ownerUid,
   });
   const raw = result?.data ?? result;
   const list = Array.isArray(raw) ? raw : raw?.scene_info_list;
   if (!Array.isArray(list)) throw new Error('Unrecognized scene definition list.');
-  const rows = list.filter(s => s && String(s.scene_id) === sceneId);
-  if (rows.length !== 1 || rows[0].home_id != null && String(rows[0].home_id) !== homeId) {
-    throw new Error('Scene definition unavailable in the selected home.');
+  const byId = new Map();
+  for (const row of list) {
+    if (!sceneIdentity(row?.scene_id) || byId.has(String(row.scene_id)) ||
+        (row.home_id != null && String(row.home_id) !== home.homeId)) {
+      throw new Error('Scene definition unavailable in the selected home.');
+    }
+    byId.set(String(row.scene_id), row);
   }
-  const row = rows[0], definition = {};
+  return byId;
+}
+
+async function getScene(account, { homeId, sceneId }) {
+  const home = await resolveHome(account, homeId);
+  const matches = (await listScenes(account, home)).filter(s => s.sceneId === sceneId);
+  if (matches.length !== 1) throw new Error('Select a unique scene from scene.list in this home.');
+  const row = (await definitions(account, home)).get(sceneId);
+  if (!row) throw new Error('Scene definition unavailable in the selected home.');
+  const definition = {};
   for (const key of ['scene_trigger','scene_condition','scene_action','scene_else_action','timewindow']) {
     if (row[key] != null && row[key] !== '') {
       const parsed = section(row[key]);
@@ -354,7 +369,22 @@ function timeWindow({ from, to, weekdays } = {}, timeZone) {
   return { from: cron(from, days), to: cron(to, '*'), filter: '', extra: '', time_zone: timeZone };
 }
 
-async function createScene(account, args, automatic) {
+async function findDuplicates(account, { home, scenes, kind, body, compare }) {
+  const conflicts = scenes.filter(scene => scene.name.trim().normalize() === body.name.normalize());
+  if (conflicts.length) return conflicts.map(scene => ({ ...scene, reason: 'name' }));
+  const candidates = scenes.filter(scene => scene.kind === kind);
+  if (!candidates.length) return [];
+  const rows = await definitions(account, home);
+  const duplicates = [];
+  for (const scene of candidates) {
+    const row = rows.get(scene.sceneId);
+    if (!row) throw new Error('米家场景清单与详情不一致，无法完成重复检查，请稍后重新读取。');
+    if (!compare(row).length) duplicates.push({ ...scene, reason: 'behavior' });
+  }
+  return duplicates;
+}
+
+async function prepareScene(account, args, automatic) {
   const home = await resolveHome(account, args.homeId);
   if (typeof args.name !== 'string' || !args.name.trim() || args.name.length > 100 ||
       !Array.isArray(args.actions) || !args.actions.length || args.actions.length > 64 || automatic !== Boolean(args.trigger)) {
@@ -363,8 +393,6 @@ async function createScene(account, args, automatic) {
   const name = args.name.trim();
   const timeZone = args.timeZone ?? 'Asia/Shanghai';
   new Intl.DateTimeFormat('en', { timeZone });
-  const actorUid = await account.getActorUid();
-  if (!actorUid) throw new Error('Account identity unavailable. Sign in again.');
   const triggerRefs = Array.isArray(args.trigger) ? args.trigger : [args.trigger];
   const conditionRefs = args.conditions ?? [];
   if ((args.elseActions || args.conditionMode) && !conditionRefs.length) {
@@ -384,9 +412,8 @@ async function createScene(account, args, automatic) {
     if (!card) throw new Error('状态条件卡已变化，请重新读取 scene.cards。');
     return wireCondition(card, catalogue.device, ref, i);
   });
-  if (scenes.some(s => s.name === name)) throw new Error('A scene with this name already exists in the selected home.');
   const body = {
-    scene_id: '0', home_id: home.homeId, owner_uid: home.ownerUid, uid: actorUid, name, type: 0, local_dev: '',
+    scene_id: '0', home_id: home.homeId, owner_uid: home.ownerUid, name, type: 0, local_dev: '',
     enable: true, enable_push: false, common_use: false, sub_usIds: [], no_record_log: false, parent_usId: '0',
     scene_id_v1: '0', room_id: '0', common_used_roomIds: [], tags: {}, extra: null, icon_url: '', enable_consist: false,
     scene_version: 0, temporary: false, data_type: 0, hm_extra_info: null, template_id: '0', value_format: 1,
@@ -394,17 +421,62 @@ async function createScene(account, args, automatic) {
     scene_else_action: args.elseActions ? actionGroup(args.elseActions) : null, scene_action: actionGroup(args.actions),
     timewindow: timeWindow(args.activeWindow, timeZone),
   };
-  let ack;
-  try { ack = await account.transport.request(service + 'Edit', body, { mutation: true }); }
-  catch (error) {
-    if (error.code !== 'NOT_CONFIRMED') throw error;
-    throw Object.assign(new Error('Scene submission could not be confirmed. Check scene.list before repeating.'), { code: 'NOT_CONFIRMED' });
+  const kind = automatic ? 'automation' : 'manual';
+  const plan = { home, kind, body, catalogs, scenes, compare: compareWith(body) };
+  return { ...plan, duplicates: await findDuplicates(account, plan) };
+}
+
+async function submitScene(account, { home, kind, body, scenes, duplicates, compare }) {
+  if (duplicates.length) {
+    throw Object.assign(new Error('A scene with this name or behavior already exists. Inspect it with scene.get.'),
+      { code: 'DUPLICATE_SCENE', duplicates });
   }
-  const sceneId = ack?.scene_id;
-  if (!(Number.isSafeInteger(sceneId) && sceneId > 0 || typeof sceneId === 'string' && /^[1-9]\d*$/.test(sceneId))) {
-    throw Object.assign(new Error('No valid scene ID was returned. Check scene.list before repeating.'), { code: 'NOT_CONFIRMED' });
+  const uid = await account.getActorUid();
+  if (!uid) throw new Error('Account identity unavailable. Sign in again.');
+  const ack = await writeOnce(() => account.transport.request(service + 'Edit', { ...body, uid }, { mutation: true }));
+  const id = ack?.scene_id ?? ack?.data?.scene_id;
+  const ackId = sceneIdentity(id) && /^[1-9]\d*$/.test(String(id)) ? String(id) : undefined;
+  const { name } = body;
+  const result = { homeId: home.homeId, name, kind };
+  const previousIds = new Set(scenes.map(scene => scene.sceneId));
+  let differences = [];
+  const verifiedId = await readBack(async () => {
+    const current = await listScenes(account, home);
+    const matches = current.filter(scene => ackId ? scene.sceneId === ackId : scene.name === name && scene.kind === kind);
+    if (matches.length !== 1) return;
+    const [summary] = matches;
+    const { sceneId } = summary;
+    if (!/^[1-9]\d*$/.test(sceneId) || previousIds.has(sceneId) ||
+        current.filter(scene => scene.sceneId === sceneId).length !== 1) return;
+    const row = (await definitions(account, home)).get(sceneId);
+    if (!row) return;
+    differences = compare(row);
+    if (summary.kind !== kind) differences.push('kind');
+    if (summary.name !== name || (row.name != null && row.name !== name)) differences.push('name');
+    if (![true, 1, '1'].includes(row.enable)) differences.push('enabled');
+    if (!differences.length) return sceneId;
+  });
+  if (verifiedId) return { ...result, sceneId: verifiedId, status: 'confirmed', confirmed: true, readback: 'matched' };
+  if (ackId && !previousIds.has(ackId)) {
+    return { ...result, sceneId: ackId, status: 'accepted', confirmed: false,
+      readback: differences.length ? 'mismatch' : 'unavailable', differences,
+      message: '米家已返回场景 ID，尚未确认配置一致。请用 scene.get 核对，勿重复创建。' };
   }
-  return { sceneId: String(ack.scene_id), homeId: home.homeId, name, status: 'accepted' };
+  throw unconfirmed('未能确认场景创建结果，请用 scene.list 和 scene.get 核对，勿重复创建。');
+}
+
+// Concurrent MCP calls must not both pass the same preflight before Edit.
+const creating = new Set();
+async function createScene(account, args, automatic) {
+  if (creating.has(args.homeId)) {
+    throw Object.assign(new Error('该家庭正在创建场景，请稍后核对 scene.list。'), { code: 'SCENE_BUSY' });
+  }
+  creating.add(args.homeId);
+  try {
+    return await submitScene(account, await prepareScene(account, args, automatic));
+  } finally {
+    creating.delete(args.homeId);
+  }
 }
 
 export const sceneTools = {
@@ -427,6 +499,8 @@ export const sceneTools = {
       })),
     };
   },
+  'scene.preview': async (account, args) => describePlan(await prepareScene(account, args, false), args),
+  'automation.preview': async (account, args) => describePlan(await prepareScene(account, args, true), args),
   'scene.create': (account, args) => createScene(account, args, false),
   'automation.create': (account, args) => createScene(account, args, true),
   'scene.run': (account, { homeId, sceneId }) => account.client.runScene(sceneId, homeId),
