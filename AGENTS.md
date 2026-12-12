@@ -1,6 +1,6 @@
 # 米家 Agent 入口
 
-用户用自然语言描述目标，你负责在这个目录调用工具。首次运行 `npm ci`。终端扫码用 `node bin/mivibe.js login`。通过 MCP 时使用 `account_login_start` 展示 PNG 二维码；如果客户端不显示图片，引导用户在运行 CloudCLI 的同一台电脑上打开返回的本机预览链接，再用 `account_login_finish` 等待手机授权。
+用户用自然语言描述目标，你负责在这个目录调用工具。首次运行 `npm ci`。终端扫码用 `node bin/mivibe.js login`；首次需设置凭证加密口令，后续 CLI 进程会在本机隐藏提示输入。通过 MCP 先调用 `account_unlock`，引导用户在运行 MCP 的同一台电脑打开返回的本机页面输入口令。不要让用户把口令发到对话，也不要把口令作为工具参数。解锁后使用 `account_login_start` 展示 PNG 二维码；如果客户端不显示图片，引导用户在同一台电脑上打开返回的二维码预览链接，再用 `account_login_finish` 等待手机授权。
 
 ## 发现和调用
 
@@ -26,3 +26,7 @@ node bin/mivibe.js call home.list '{}'
 `src/account.js` 管理扫码会话。`src/devices.js`、`src/scenes.js`、`src/geek.js` 和 `src/tunnel.js` 实现工具。`src/tools.js` 将参数校验和调用逻辑提供给 CLI 和 MCP。新的工具同时导出描述、输入 schema 和实现，两个入口就能从同一份定义发现它。
 
 运行 `npm test` 查看从发现设备、选择卡片到生成请求的离线用例。测试使用临时会话与合成响应，可在没有米家账号和中枢时运行。
+
+## Git 提交与发布
+
+每次执行 Git 提交前，先在 README 的“更新内容”中增加本次说明，并把 README 修订交给用户审阅。用户确认后，再准备发布包、提交并推送到 GitHub，随后创建对应的 GitHub Release。用户确认前不提交、不推送、不发布。

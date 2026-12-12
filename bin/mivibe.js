@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { isAbsolute } from 'node:path';
 import { login, logout, status } from '../src/account.js';
 import { callTool, errorResult, schemas } from '../src/tools.js';
+import { ensureVaultInTerminal } from '../src/vault-cli.js';
 
 const help = `miVibeChoreo • 米家 Agent 工具
 
@@ -37,11 +38,20 @@ async function main([command, ...args]) {
       console.log(help);
       return;
     case 'login':
-      if (args.length === 0) return print(await login());
-      if (args.length === 2 && args[0] === '--qr-file' && args[1]) return print(await login({ qrFile: args[1] }));
+      if (args.length === 0) {
+        await ensureVaultInTerminal({ initializeEmpty: true });
+        return print(await login());
+      }
+      if (args.length === 2 && args[0] === '--qr-file' && args[1]) {
+        await ensureVaultInTerminal({ initializeEmpty: true });
+        return print(await login({ qrFile: args[1] }));
+      }
       break;
     case 'status':
-      if (!args.length) return print(await status());
+      if (!args.length) {
+        await ensureVaultInTerminal();
+        return print(await status());
+      }
       break;
     case 'logout':
       if (!args.length) return print(await logout());
@@ -51,7 +61,23 @@ async function main([command, ...args]) {
       if (args.length === 1 && Object.hasOwn(schemas, args[0])) return print(schemas[args[0]]);
       break;
     case 'call':
-      if (args.length >= 1 && args.length <= 2) return print(await callTool(args[0], await readArgs(args[1])));
+      if (args.length >= 1 && args.length <= 2) {
+        const name = args[0];
+        if (!Object.hasOwn(schemas, name)) return print(await callTool(name, await readArgs(args[1])));
+        if (name === 'account.unlock') {
+          const input = await readArgs(args[1]);
+          if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length) {
+            return print(await callTool(name, input));
+          }
+          await ensureVaultInTerminal({ initializeEmpty: true });
+          return print({ unlocked: true });
+        }
+        const input = await readArgs(args[1]);
+        if (!['account.logout', 'tunnel.start', 'tunnel.status', 'tunnel.stop'].includes(name)) {
+          await ensureVaultInTerminal({ initializeEmpty: name === 'account.login.start' });
+        }
+        return print(await callTool(name, input));
+      }
       break;
     case 'mcp-config':
       if (!args.length) return print({ mcpServers: { mivibe: {

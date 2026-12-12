@@ -1,5 +1,6 @@
 import Ajv from 'ajv';
 import { openAccount, startLogin, finishLogin, status, logout } from './account.js';
+import { createCredentialPrompt } from './credential-prompt.js';
 import { deviceTools, deviceSchemas } from './devices.js';
 import { sceneTools, sceneSchemas } from './scenes.js';
 import { tunnelTools, tunnelSchemas } from './tunnel.js';
@@ -9,6 +10,7 @@ function accountSchema(description, properties = {}) {
 }
 
 const auth = {
+  'account.unlock': () => createCredentialPrompt(),
   'account.status': () => status(),
   'account.login.start': () => startLogin(),
   'account.login.finish': args => finishLogin(args),
@@ -16,6 +18,7 @@ const auth = {
 };
 
 export const schemas = {
+  'account.unlock': accountSchema('在本机设置或输入凭证加密口令；口令不会作为工具参数发送。'),
   'account.status': accountSchema('检查当前米家账号登录状态。'),
   'account.login.start': accountSchema('生成米家 App 授权二维码图片；若客户端不显示图片，提供本机浏览器预览链接。已登录时直接返回状态。'),
   'account.login.finish': accountSchema('用户扫码后查询授权结果。如果仍在等待，可再次调用。', {
@@ -43,6 +46,9 @@ export async function callTool(name, args = {}, accountFactory = openAccount) {
 
 export function errorResult(error) {
   const code = error.code || 'ERROR';
+  if (code === 'VAULT_LOCKED') {
+    return { code, message: '凭证已锁定。MCP 请先调用 account_unlock 并在本机页面输入口令；CLI 请在本机终端重新运行命令。' };
+  }
   if (code === 'AUTH_REQUIRED' || code === 'AUTH_EXPIRED') {
     return { code, message: '请使用 login 或 account.login.start 重新扫码授权。' };
   }
