@@ -132,6 +132,8 @@ node bin/mivibe.js call scene.update.preview '{"homeId":"100","sceneId":"81","na
 
 用 `account_status` 检查米家授权。需要扫码时，调用 `account_login_start` 展示 PNG 二维码。客户端不显示图片时，可打开工具返回的二维码预览链接。扫码后调用 `account_login_finish` 完成授权。
 
+`account_login_start` 返回二维码时，服务端已在后台启动授权长轮询维持会话并接收手机确认，二维码有效期 120 秒。期间用 `account_login_finish` 查询状态即可，不要反复调用 `account_login_start` 刷新二维码，那会作废正在扫描的会话。若米家 App 提示「二维码已过期，请刷新后重新扫描」或「系统错误，请稍候再试 :70036」，说明会话已失效，重新调用 `account_login_start` 获取新码后再扫。
+
 ## 在外网打开极客版网页
 
 在能访问中枢局域网的电脑或 NAS 上运行项目，对 Agent 说「帮我开一个中枢网关的内网穿透」。已登录时，Agent 会从米家设备清单识别中枢、读取 MIoT IP 属性，并检查该 IP 是否在当前局域网且返回极客版页面。账号未登录、属性不可读或 IP 不可达时，会扫描本机直连网段。你选定一台后，它会转发该中枢的 80 端口，检查公网首页，并返回临时 HTTPS 链接。若连接已注册但本机没能打开公网首页，结果会标记为 `public_unverified`，可用 `tunnel.status` 复查。发现和开隧道不需要米家扫码，登录网页仍需极客版登录码。

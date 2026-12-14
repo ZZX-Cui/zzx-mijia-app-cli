@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -117,7 +117,11 @@ globalThis.fetch = async input => {
   const pathname = new URL(input).pathname;
   if (pathname === '/pass/serviceLogin') return Response.json({ code: 1, location: 'https://account.xiaomi.com/test/session' });
   if (pathname === '/longPolling/loginUrl') return Response.json({ code: 0, lp: 'https://account.xiaomi.com/test/poll', qr: 'https://account.xiaomi.com/test/image', loginUrl: 'https://account.xiaomi.com/test/scan' });
-  if (pathname === '/test/poll') return new Promise(() => {});
+  if (pathname === '/test/poll') {
+    const { appendFileSync } = await import('node:fs');
+    appendFileSync(process.env.MOCK_LOG, 'poll\\n');
+    return new Promise(() => {});
+  }
   throw new Error('Unexpected request in test: ' + pathname);
 };
 `);
@@ -125,7 +129,7 @@ globalThis.fetch = async input => {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [cli, 'mcp'],
-    env: { ...process.env, XDG_CONFIG_HOME: dir, NODE_OPTIONS: `--import=${pathToFileURL(setup).href}` },
+    env: { ...process.env, XDG_CONFIG_HOME: dir, MOCK_LOG: join(dir, 'poll.log'), NODE_OPTIONS: `--import=${pathToFileURL(setup).href}` },
     stderr: 'pipe',
   });
   await agent.connect(transport);
@@ -141,5 +145,10 @@ globalThis.fetch = async input => {
   const preview = await fetch(previewUrl);
   assert.equal(preview.status, 200);
   assert.match(await preview.text(), /米家扫码授权/);
+  // startLogin 已启动后台 lp 长轮询；finish 只读取同一会话状态，不应再次发起 lp。
+  assert.equal(await readFile(join(dir, 'poll.log'), 'utf8'), 'poll\n');
+  const pending = await agent.callTool({ name: 'account_login_finish', arguments: { waitMs: 1 } });
+  assert.deepEqual(JSON.parse(pending.content[0].text), { authenticated: false });
+  assert.equal(await readFile(join(dir, 'poll.log'), 'utf8'), 'poll\n');
   await agent.callTool({ name: 'account_logout', arguments: {} });
 });
