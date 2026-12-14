@@ -39,3 +39,7 @@ node bin/mivibe.js call home.list '{}'
 ## Git 提交与发布
 
 每次执行 Git 提交前，先在 README 的“更新内容”中增加本次说明，并把 README 修订交给用户审阅。用户确认后，再准备发布包、提交并推送到 GitHub，随后创建对应的 GitHub Release。用户确认前不提交、不推送、不发布。
+
+## 扫码排错
+
+`account_login_start` 返回二维码时，服务端已在后台启动授权长轮询来维持会话并接收手机确认，二维码有效期 120 秒。期间用 `account_login_finish` 查询状态即可，不要反复调用 `account_login_start` 刷新二维码，那会作废正在扫描的会话。若米家 App 提示「二维码已过期，请刷新后重新扫描」或「系统错误，请稍候再试 :70036」，说明会话已失效，重新调用 `account_login_start` 获取新码后再扫。
